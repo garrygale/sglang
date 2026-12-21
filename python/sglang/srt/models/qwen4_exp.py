@@ -126,6 +126,12 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
+from sglang.srt.spec_capture_sink import (
+    ARTIFACT_KV_KEYS,
+    ARTIFACT_KV_VALUES,
+    ARTIFACT_TOPK,
+    compact_qsa_topk,
+)
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
@@ -2185,6 +2191,95 @@ class Qwen4ExpLinearDecoderLayer(
         return self._run_ffn_stage(hidden_states, forward_batch)
 
 
+class QsaKvCapture:
+    """What --spec-capture-kv-layer-ids keeps of one captured prefill.
+
+    The named QSA layers stash the K/V they hand to attention (what the KV
+    pool stores) and the indexer's selection as block ids; the model stacks
+    them, in layer order, onto the forward's LogitsProcessorOutput.
+    """
+
+    def __init__(self, layer_ids, compress_ratio: int):
+        # Ascending: the artifacts' layer axis follows the layer numbers.
+        self.layer_ids = sorted(layer_ids)
+        self.compress_ratio = compress_ratio
+        # SGLANG_SPEC_CAPTURE_STRICT=1 reads each selection back to confirm its
+        # layout (a device sync per captured layer).
+        self.check = os.environ.get("SGLANG_SPEC_CAPTURE_STRICT", "0") == "1"
+        # layer id -> (keys, values, selection) stashed by the current forward.
+        self.layers = {}
+
+    def stash(
+        self,
+        layer_id: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        topk_indices: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+    ) -> None:
+        # The scheduler slices the stash with the aux hidden states' offsets,
+        # so it is kept for the forwards that capture those in full: prefills.
+        mode = forward_batch.capture_hidden_mode
+        if not forward_batch.forward_mode.is_extend():
+            return
+        if mode is None or not mode.is_full():
+            return
+        if topk_indices is None or topk_indices.shape[1] == 0:
+            raise RuntimeError(
+                "spec-capture: the QSA indexer returned no selection for this "
+                "prefill; --spec-capture-kv-layer-ids needs its top-k on every row"
+            )
+        self.layers[layer_id] = (
+            k.clone(),
+            v.clone(),
+            compact_qsa_topk(topk_indices, self.compress_ratio, check=self.check),
+        )
+
+    def reset(self) -> None:
+        self.layers.clear()
+
+    def collect(self, forward_batch: ForwardBatch, output):
+        """The stashed prefill as ``kv_k``/``kv_v``/``topk`` on ``output``.
+
+        Each ``[rows, L, ...]``, L the captured layers in layer order and rows
+        the forward's token rows, cut to the selection's where DP padding
+        added trailing ones.
+        """
+        stashed = self.layers
+        self.layers = {}
+        if not stashed:
+            return output
+        missing = [layer_id for layer_id in self.layer_ids if layer_id not in stashed]
+        if missing:
+            raise RuntimeError(f"spec-capture: layers {missing} stashed no K/V")
+        if not isinstance(output, LogitsProcessorOutput):
+            raise RuntimeError(
+                "spec-capture: the forward returned no logits output to attach "
+                "the K/V to"
+            )
+        per_layer = [stashed[layer_id] for layer_id in self.layer_ids]
+        kv_k = torch.stack([item[0] for item in per_layer], dim=1)
+        kv_v = torch.stack([item[1] for item in per_layer], dim=1)
+        topk = torch.stack([item[2] for item in per_layer], dim=1)
+        rows = topk.shape[0]
+        if kv_k.shape[0] < rows:
+            raise RuntimeError(
+                f"spec-capture: {rows} selection rows against {kv_k.shape[0]} K/V rows"
+            )
+        kv_k, kv_v = kv_k[:rows], kv_v[:rows]
+        if output.hidden_states is not None and output.hidden_states.shape[0] != rows:
+            raise RuntimeError(
+                f"spec-capture: {rows} selection rows against "
+                f"{output.hidden_states.shape[0]} hidden-state rows"
+            )
+        output.spec_capture_kv = {
+            ARTIFACT_KV_KEYS: kv_k,
+            ARTIFACT_KV_VALUES: kv_v,
+            ARTIFACT_TOPK: topk,
+        }
+        return output
+
+
 class Qwen4ExpAttentionDecoderLayer(
     Qwen4ExpLayerExtensionMixin, Qwen3_5AttentionDecoderLayer
 ):
@@ -2216,6 +2311,9 @@ class Qwen4ExpAttentionDecoderLayer(
             and getattr(config, "kv_fp4_quant", True)
             and get_model().kv_cache_dtype != "fp4_e4m3_block16"
         )
+        # Set by Qwen4ExpForConditionalGeneration.set_spec_capture: a QsaKvCapture
+        # shared by the captured layers, or None.
+        self.spec_capture_kv = None
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
         if self.is_qsa:
@@ -2392,6 +2490,10 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
+        if self.spec_capture_kv is not None:
+            self.spec_capture_kv.stash(
+                self.layer_id, k, v, attention_kwargs.get("topk_indices"), forward_batch
+            )
         if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
             attention_kwargs["output_gate"] = gate
             gate = None
@@ -2454,6 +2556,9 @@ ALL_DECODER_LAYER_TYPES = {
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
     capture_final_mix = False
+    # A QsaKvCapture once the ForConditionalGeneration sets one up for
+    # --enable-spec-capture-kv-layer-ids.
+    spec_capture_kv = None
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         num_layers = self.config.num_hidden_layers
@@ -2745,9 +2850,39 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
     capture_hc_with_aux = False
+    # --spec-capture-last-hidden: "final" keeps the post-mix hidden state,
+    # "hc" the streams the final mixer reads.
+    spec_capture_last_hidden = "final"
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
+
+    def set_spec_capture(self, *, kv_layer_ids=None, last_hidden: str = "final"):
+        """What --enable-spec-capture stores beyond the aux hidden states.
+
+        ``kv_layer_ids``: the sparse-attention layers whose K/V, as written to
+        the KV pool, and selection are stashed; ``last_hidden``: see the class
+        attribute.
+        """
+        if not self.pp_group.is_last_rank:
+            return
+        if last_hidden not in ("final", "hc"):
+            raise ValueError(
+                f"unknown spec-capture last-hidden mode {last_hidden!r}"
+            )
+        self.spec_capture_last_hidden = last_hidden
+        capture = None
+        for layer_id in kv_layer_ids or ():
+            layer = self.model.layers[layer_id]
+            if not isinstance(layer, Qwen4ExpAttentionDecoderLayer) or not layer.is_qsa:
+                raise ValueError(
+                    f"--spec-capture-kv-layer-ids: layer {layer_id} is not a "
+                    "sparse-attention layer"
+                )
+            if capture is None:
+                capture = QsaKvCapture(kv_layer_ids, layer.indexer.compress_ratio)
+            layer.spec_capture_kv = capture
+        self.model.spec_capture_kv = capture
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
         prepare = getattr(self.model, "prepare_before_cuda_graph_capture", None)
@@ -2804,6 +2939,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         get_embedding: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
+        # A failed forward leaves its stashes behind; the next one starts clean.
+        kv_capture = self.model.spec_capture_kv
+        if kv_capture is not None:
+            kv_capture.reset()
         output = super().forward(
             input_ids=input_ids,
             positions=positions,
@@ -2819,6 +2958,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 output.hidden_states = torch.cat(
                     (output.hidden_states, hc_hidden_states), dim=-1
                 )
+            if self.spec_capture_last_hidden == "hc":
+                output.last_hidden_states = hc_hidden_states
+        if kv_capture is not None:
+            output = kv_capture.collect(forward_batch, output)
         return output
 
     def _load_qwen4_exp_ple_buffer(

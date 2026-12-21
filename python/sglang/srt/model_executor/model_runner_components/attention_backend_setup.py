@@ -78,6 +78,36 @@ def configure_aux_hidden_state_capture(
         configure_megakernel_aux(model, dflash_target_layer_ids)
 
 
+def configure_spec_capture(*, model, is_draft_worker: bool) -> None:
+    """Wire --enable-spec-capture's model-side options (see spec_capture_sink.py).
+
+    --spec-capture-kv-layer-ids has the target stash those layers' K/V and
+    sparse selection; --spec-capture-last-hidden hc its hyper-connection
+    streams. Both need the model's hook; the aux hidden states ride the
+    capture configured above.
+    """
+    features = get_exec().features
+    if is_draft_worker or not features.enable_spec_capture:
+        return
+    kv_layer_ids = features.spec_capture_kv_layer_ids
+    last_hidden = features.spec_capture_last_hidden
+    if not kv_layer_ids and last_hidden == "final":
+        return
+    if kv_layer_ids and get_parallel().attn_tp_size != 1:
+        raise ValueError(
+            "--spec-capture-kv-layer-ids needs the whole K/V on the writer rank, "
+            "but attention-TP shards the KV heads: run attention under DP "
+            "(--enable-dp-attention with dp_size == tp_size, attention-TP size 1)"
+        )
+    if not hasattr(model, "set_spec_capture"):
+        raise ValueError(
+            f"Model {model.__class__.__name__} does not implement "
+            "set_spec_capture, which --spec-capture-kv-layer-ids and "
+            "--spec-capture-last-hidden hc require."
+        )
+    model.set_spec_capture(kv_layer_ids=kv_layer_ids, last_hidden=last_hidden)
+
+
 def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
     """Init attention kernel backend."""
     from sglang.srt.configs.model_config import AttentionArch

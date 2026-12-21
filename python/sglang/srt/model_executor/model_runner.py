@@ -185,6 +185,7 @@ from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
     configure_aux_hidden_state_capture,
+    configure_spec_capture,
     get_attention_backend,
     resolve_attention_backend_strs,
 )
@@ -1471,6 +1472,7 @@ class ModelRunner:
             dflash_target_layer_ids=self.spec_aux_config.dflash_target_layer_ids,
             is_dspark=self.spec_aux_config.is_dspark,
         )
+        configure_spec_capture(model=self.model, is_draft_worker=self.is_draft_worker)
         # Resolve before building: backends read the pair off the runner while
         # they construct (the FlashInfer KV-access check).
         resolved = resolve_attention_backend_strs(model_runner=self)
