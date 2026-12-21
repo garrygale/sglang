@@ -202,6 +202,49 @@ class ExecFeatures(msgspec.Struct):
         "differ from draft-checkpoint layer ids. Required for DFLASH and DSPARK; "
         "EAGLE3 defaults to the model's EAGLE3 layers.",
     ] = None
+    # Server-side speculative-training capture (see spec_capture_sink.py): the
+    # request's `spec_capture` dict names the Mooncake objects its prefill's
+    # captured tensors are written to.
+    enable_spec_capture: A[
+        bool,
+        "Enable server-side speculative-training capture: a request's "
+        "`spec_capture` dict names the Mooncake objects to write its prefill's "
+        "captured tensors to (SpecForge DataFlow layout) instead of returning "
+        "them. Aux-hidden-state capture turns on as with "
+        "--enable-return-aux-hidden-states, with --spec-capture-method naming "
+        "the convention. Requires --chunked-prefill-size -1.",
+    ] = False
+    spec_capture_method: A[
+        str,
+        Arg(
+            help="Capture convention for --enable-spec-capture: eagle3, dflash "
+            "or dspark, matching the draft strategy being trained.",
+            choices=["eagle3", "dflash", "dspark"],
+        ),
+    ] = "eagle3"
+    spec_capture_aux_layer_ids: A[
+        Optional[List[int]],
+        "Target layer ids whose hidden states are captured for spec-capture "
+        "requests, in the --return-aux-hidden-state-layer-ids convention. "
+        "Defaults to the model's EAGLE3 layers when unset.",
+    ] = None
+    spec_capture_kv_layer_ids: A[
+        Optional[List[int]],
+        "Attention layers whose K/V, as written to the KV pool, and sparse "
+        "selection a spec-capture request can store (QSA targets only, Qwen4). "
+        "The writer rank must hold the whole K/V: run attention under DP "
+        "(attention-TP size 1).",
+    ] = None
+    spec_capture_last_hidden: A[
+        str,
+        Arg(
+            help="Which last hidden state spec-capture stores: final, the "
+            "hidden state after the final norm; hc, the hyper-connection "
+            "streams after the last decoder layer, which the final mixer "
+            "reads (hc_count * hidden_size, Qwen4).",
+            choices=["final", "hc"],
+        ),
+    ] = "final"
     enable_return_routed_experts: A[
         bool,
         "Enable returning routed experts of each layer with responses. With "

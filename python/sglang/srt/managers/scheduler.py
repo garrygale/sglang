@@ -892,6 +892,11 @@ class Scheduler(
 
         self.init_batch_result_processor()
 
+        if self.server_args.enable_spec_capture:
+            from sglang.srt import spec_capture_sink
+
+            spec_capture_sink.maybe_init_sink(self.server_args)
+
         self.init_internal_state()
 
         self.init_rank_consensus_checker()
@@ -3904,6 +3909,25 @@ class Scheduler(
         """Extension point for request-local state, including session requests."""
         return Req(*args, **kwargs)
 
+    def _check_spec_capture_request(self, req: Req) -> Optional[str]:
+        """Why the scheduler cannot capture ``req``, or None.
+
+        A capture is the prefill's tensors, published by the sink when the
+        finished request is processed; a request that goes on to decode would
+        wait for a publication that never comes.
+        """
+        if not self.server_args.enable_spec_capture:
+            return (
+                "the request asks for spec_capture, but the server was not "
+                "started with --enable-spec-capture"
+            )
+        if req.sampling_params.max_new_tokens != 0:
+            return (
+                "a spec_capture request must be prefill-only: set max_new_tokens "
+                f"to 0 (got {req.sampling_params.max_new_tokens})"
+            )
+        return None
+
     def handle_generate_request(
         self,
         recv_req: TokenizedGenerateReqInput,
@@ -4000,8 +4024,17 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
                 decision_layout=recv_req.decision_layout,
                 filler_seed=recv_req.filler_seed,
+                spec_capture=recv_req.spec_capture,
             )
             req.tokenizer = self.tokenizer
+
+            if req.spec_capture is not None:
+                error_msg = self._check_spec_capture_request(req)
+                if error_msg:
+                    logger.error(error_msg)
+                    prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
+                    self.request_retirer.retire_unadmitted(req)
+                    return
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -6274,6 +6307,13 @@ class Scheduler(
             # Dropping the last refs can free large multimodal tensors; do it off-thread.
             self.uocr_runtime.overlap_release.defer(retired)
 
+    def _should_copy_hidden_states_to_cpu(self, batch: ScheduleBatch) -> bool:
+        """Avoid redundant multi-GiB capture D2H on non-writer TP ranks."""
+        return batch.return_hidden_states and (
+            get_parallel().attn_tp_rank == 0
+            or any(req.spec_capture is None for req in batch.reqs)
+        )
+
     @contextmanager
     def _forward_isolation(self, batch: ScheduleBatch, *, overlap: bool):
         """Make SB transactional across one forward (overlap and non-overlap).
@@ -6487,7 +6527,9 @@ class Scheduler(
                             # overlaps.
                             batch_result.copy_to_cpu(
                                 return_logprob=batch.return_logprob,
-                                return_hidden_states=batch.return_hidden_states,
+                                return_hidden_states=(
+                                    self._should_copy_hidden_states_to_cpu(batch)
+                                ),
                             )
                         else:
                             self._copy_result_to_cpu(batch_result, batch)
@@ -6599,7 +6641,9 @@ class Scheduler(
                     ):
                         batch_result.copy_to_cpu(
                             return_logprob=batch.return_logprob,
-                            return_hidden_states=batch.return_hidden_states,
+                            return_hidden_states=(
+                                self._should_copy_hidden_states_to_cpu(batch)
+                            ),
                         )
             else:
                 kwargs = (
@@ -6814,7 +6858,7 @@ class Scheduler(
         result.copy_done = self.device_module.Event()
         result.copy_to_cpu(
             return_logprob=batch.return_logprob,
-            return_hidden_states=batch.return_hidden_states,
+            return_hidden_states=self._should_copy_hidden_states_to_cpu(batch),
         )
 
     def _copy_result_to_cpu(
@@ -6829,7 +6873,7 @@ class Scheduler(
         copy_fn = partial(
             batch_result.copy_to_cpu,
             return_logprob=batch.return_logprob,
-            return_hidden_states=batch.return_hidden_states,
+            return_hidden_states=self._should_copy_hidden_states_to_cpu(batch),
         )
         if batch_result.dllm_output_ready is not None:
             self.copy_stream.wait_event(batch_result.dllm_output_ready)
@@ -6855,6 +6899,11 @@ class Scheduler(
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
         self.deferred_responses.stream_released()
+        # Complete capture transfers on the scheduler thread before processing
+        # any kind of next result (prefill, decode, or idle).  This preserves
+        # the output socket's single-thread ownership under mixed traffic.
+        self.batch_result_processor.drain_spec_captures()
+
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
@@ -7088,6 +7137,16 @@ class Scheduler(
         # Flush any health-check signal deferred while the engine was busy.
         self.maybe_send_health_check_signal()
 
+        # A capture response is intentionally delayed until its background
+        # sink transfer completes; finish it on this thread so ownership of
+        # the output socket remains single-threaded.  Do not enter the idle
+        # sleeper while a transfer is outstanding, or the producer waiting
+        # for that response could deadlock.
+        self.batch_result_processor.drain_spec_captures()
+        if self.batch_result_processor.has_pending_spec_captures():
+            time.sleep(0.001)
+            return
+
         # Publish before the fully-idle gate: a no-batch-but-not-idle stall
         # (queues parked under KV pressure / disagg transfer) has no
         # process_batch_result to publish the growing gauge, and gating here
@@ -7201,6 +7260,7 @@ class Scheduler(
                 or self._pending_results(ignore_idle_batches) == 0
             )
             and self._pp_microbatches_drained()
+            and not self.batch_result_processor.has_pending_spec_captures()
         )
 
         lists = self.request_lists()

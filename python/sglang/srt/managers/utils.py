@@ -315,6 +315,18 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
+        if return_hidden_states and self.logits_output.last_hidden_states is not None:
+            # Spec-capture's last hidden rides the same async D2H as the aux
+            # hidden states.
+            self.logits_output.last_hidden_states = _async_d2h(
+                self.logits_output.last_hidden_states
+            )
+        if return_hidden_states and self.logits_output.spec_capture_kv:
+            # ... and so do the captured K/V and selection (spec_capture_sink.py).
+            self.logits_output.spec_capture_kv = {
+                name: _async_d2h(tensor)
+                for name, tensor in self.logits_output.spec_capture_kv.items()
+            }
         if self.dllm_block_done is not None:
             self.dllm_block_done = _async_d2h(self.dllm_block_done)
             if self.dllm_output_ready is not None:

@@ -1245,6 +1245,85 @@ def handle_aux_hidden_state_capture(server_args: Any):
     )
 
 
+_SPEC_CAPTURE_METHODS = ("eagle3", "dflash", "dspark")
+
+
+def handle_spec_capture(server_args: Any):
+    """--enable-spec-capture: check its arguments and turn on aux capture.
+
+    Runs right before handle_aux_hidden_state_capture, which then sees the
+    flags a capture server implies.
+    """
+    cfg = resolving_view(server_args)
+    aux_layer_ids = cfg.spec_capture_aux_layer_ids
+    kv_layer_ids = cfg.spec_capture_kv_layer_ids
+    if not cfg.enable_spec_capture:
+        if aux_layer_ids is not None or kv_layer_ids is not None:
+            raise ValueError(
+                "--spec-capture-aux-layer-ids and --spec-capture-kv-layer-ids "
+                "require --enable-spec-capture."
+            )
+        return
+    method = cfg.spec_capture_method
+    if method not in _SPEC_CAPTURE_METHODS:
+        raise ValueError(
+            f"--spec-capture-method must be one of {_SPEC_CAPTURE_METHODS}, "
+            f"got {method!r}."
+        )
+    if cfg.chunked_prefill_size != -1:
+        raise ValueError(
+            "--enable-spec-capture requires --chunked-prefill-size -1 "
+            "(single-pass prefill) so the captured tensors cover the whole "
+            "sequence"
+        )
+    if cfg.pp_size != 1:
+        raise ValueError(
+            "--enable-spec-capture only supports pp_size == 1: the capture "
+            "hooks only see the layers on the last pipeline rank."
+        )
+    if cfg.speculative_draft_model_path is not None:
+        raise ValueError(
+            "--enable-spec-capture captures without a draft; drop "
+            "--speculative-draft-model-path."
+        )
+    if method != "eagle3" and not aux_layer_ids:
+        raise ValueError(
+            f"--enable-spec-capture with {method} requires "
+            "--spec-capture-aux-layer-ids."
+        )
+    if cfg.spec_capture_last_hidden not in ("final", "hc"):
+        raise ValueError(
+            "--spec-capture-last-hidden must be 'final' or 'hc', got "
+            f"{cfg.spec_capture_last_hidden!r}."
+        )
+    for flag, layer_ids in (
+        ("--spec-capture-aux-layer-ids", aux_layer_ids),
+        ("--spec-capture-kv-layer-ids", kv_layer_ids),
+    ):
+        if layer_ids is None:
+            continue
+        if not layer_ids:
+            raise ValueError(f"{flag} must not be empty.")
+        if any(layer_id < 0 for layer_id in layer_ids):
+            raise ValueError(f"{flag} must be non-negative, got {list(layer_ids)}.")
+        if len(set(layer_ids)) != len(layer_ids):
+            raise ValueError(
+                f"{flag} must not repeat a layer, got {list(layer_ids)}."
+            )
+    declared = dict(
+        enable_return_aux_hidden_states=True,
+        return_aux_hidden_state_layer_ids=aux_layer_ids,
+        speculative_algorithm=method.upper(),
+    )
+    if kv_layer_ids is not None:
+        # The captured K/V's layer axis, and the ids the sink reports, are in
+        # ascending layer order however the flag listed them.
+        declared["spec_capture_kv_layer_ids"] = sorted(kv_layer_ids)
+    if cfg.return_hidden_states_mode is None:
+        declared["return_hidden_states_mode"] = "full"
+    declare_resolution(server_args, "_handle_spec_capture", **declared)
+
+
 def check_two_batch_overlap(server_args: Any):
     # With no EP a2a backend, two-batch-overlap is only valid on the non-EP
     # DP TP-MoE path (overlapping the DP all_gatherv / reduce_scatterv with

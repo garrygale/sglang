@@ -616,5 +616,10 @@ POSITIONAL_FIELD_ORDER = (
     "metrics_server_port",
     "kv_cache_dtype_skip_layers",
     "mm_decode_slots",
+    "enable_spec_capture",
+    "spec_capture_method",
+    "spec_capture_aux_layer_ids",
+    "spec_capture_kv_layer_ids",
+    "spec_capture_last_hidden",
 )
 # fmt: on

@@ -360,6 +360,9 @@ class GenerateReqInput:
     # generated token, with prompt_tokens counted after multimodal expansion.
     routed_experts_start_len: int = 0
     return_indexer_topk: bool = False
+    # Spec-training capture sink instructions (see spec_capture_sink.py).
+    # Batch-level: List[Optional[dict]]; per-request after __getitem__.
+    spec_capture: Optional[Union[List[Optional[Dict]], Dict]] = None
 
     # The modalities of the image data [image, multi-images, video]
     modalities: Optional[List[str]] = None
@@ -1285,6 +1288,11 @@ class GenerateReqInput:
                 if self.token_indices_to_pool is not None
                 else None
             ),
+            spec_capture=(
+                self.spec_capture[i]
+                if isinstance(self.spec_capture, list)
+                else self.spec_capture
+            ),
         )
         cache[i] = sub
         return sub
@@ -1425,6 +1433,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+    # Spec-training capture sink instructions (see GenerateReqInput.spec_capture).
+    spec_capture: Optional[Dict] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
@@ -2069,6 +2079,9 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
 
+    # Spec-training capture: one result dict per request (see spec_capture_sink).
+    spec_capture: Optional[List[Any]] = None
+
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
     """Drops the detokenizer's state of a request that ended outside the output
@@ -2154,6 +2167,9 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+
+    # Spec-training capture: one result dict per request (see spec_capture_sink).
+    spec_capture: Optional[List[Any]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:

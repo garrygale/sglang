@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import os
+import time
+from dataclasses import dataclass, field
 from functools import partial
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Dict,
     List,
     Optional,
     Tuple,
@@ -54,10 +57,16 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_observability,
+    get_parallel,
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
+)
+from sglang.srt.spec_capture_sink import (
+    SPEC_CAPTURE_ARTIFACTS,
+    get_sink,
+    spec_capture_tensors,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
@@ -303,6 +312,11 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    # Spec-capture batches whose sink transfer is in flight, oldest first
+    # (see _queue_spec_captures).
+    _spec_capture_batches: List = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert current_disaggregation_mode() == DisaggregationMode.DECODE
@@ -524,6 +538,8 @@ class SchedulerBatchResultProcessor:
         # Each generation row's KV work, queued in row order for _flush_prefill.
         kv_ops: List[Callable[[], None]] = []
         checkpoint_reqs: List[Req] = []
+        # Finished capture requests whose tensors go to the Mooncake sink.
+        pending_spec_captures: List = []
 
         if self.is_generation:
             if result.copy_done is not None:
@@ -594,14 +610,24 @@ class SchedulerBatchResultProcessor:
                     and logits_output.hidden_states is not None
                 ):
                     assert extend_input_len_per_req is not None
-                    hidden_state_offset = self._append_prefill_hidden_states(
-                        req=req,
-                        logits_output=logits_output,
-                        hidden_state_offset=hidden_state_offset,
-                        capture_hidden_mode=prefill_hidden_capture_mode,
-                        extend_input_len=extend_input_len_per_req[i],
-                        store=(should_commit_output and discard_finish_reason is None),
-                    )
+                    store = should_commit_output and discard_finish_reason is None
+                    if req.spec_capture is not None:
+                        hidden_state_offset = self._append_spec_capture_states(
+                            req=req,
+                            logits_output=logits_output,
+                            hidden_state_offset=hidden_state_offset,
+                            extend_input_len=extend_input_len_per_req[i],
+                            store=store,
+                        )
+                    else:
+                        hidden_state_offset = self._append_prefill_hidden_states(
+                            req=req,
+                            logits_output=logits_output,
+                            hidden_state_offset=hidden_state_offset,
+                            capture_hidden_mode=prefill_hidden_capture_mode,
+                            extend_input_len=extend_input_len_per_req[i],
+                            store=store,
+                        )
 
                 if not still_in_batch_rows[i]:
                     # Commit nothing; only move the input logprob pointer past
@@ -656,6 +682,12 @@ class SchedulerBatchResultProcessor:
                         and not batch.spec_algorithm.is_none()
                     ):
                         req.kv.commit_decode(1)
+                    if req.spec_capture is not None and req.finished():
+                        pending = self._sink_spec_capture(
+                            req, failed=discard_finish_reason is not None
+                        )
+                        if pending is not None:
+                            pending_spec_captures.append(pending)
                     if req.finished():
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
@@ -801,12 +833,17 @@ class SchedulerBatchResultProcessor:
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
                 run_release_ops(kv_ops)
                 auxiliary_output.consume(batch, commits)
-            self._flush_prefill(
-                batch,
-                self._reqs_still_in_batch(batch, still_in_batch_rows),
-                kv_ops,
-                skip_stream_req,
-            )
+            stream_reqs = self._reqs_still_in_batch(batch, still_in_batch_rows)
+            if pending_spec_captures:
+                # A capture request streams once its sink transfer completes
+                # (drain_spec_captures); its KV work is not held back.
+                held = {id(item[0]) for item in pending_spec_captures}
+                stream_reqs = [req for req in stream_reqs if id(req) not in held]
+            self._flush_prefill(batch, stream_reqs, kv_ops, skip_stream_req)
+            if pending_spec_captures:
+                self._queue_spec_captures(
+                    pending_spec_captures, return_logprob=batch.return_logprob
+                )
 
         can_run_cuda_graph = result.can_run_cuda_graph
         # None on decode->extend converted batches; they are decode work and
@@ -979,6 +1016,177 @@ class SchedulerBatchResultProcessor:
                     f"{batch.contains_last_prefill_chunk}). "
                     f"Placeholder zeros would be appended to output_ids."
                 )
+
+    def _append_spec_capture_states(
+        self,
+        *,
+        req: Req,
+        logits_output: LogitsProcessorOutput,
+        hidden_state_offset: int,
+        extend_input_len: int,
+        store: bool,
+    ) -> int:
+        """Advance past a capture request's rows, keeping their slices for the sink.
+
+        Same offset arithmetic as ``_append_prefill_hidden_states`` under full
+        capture, but keeps tensor slices (aux concat, last hidden, K/V and
+        selection) rather than the JSON-able response payload.
+        """
+        start = hidden_state_offset
+        end = start + extend_input_len
+        # Only attention-TP rank 0 owns the Mooncake sink.  Copying these very
+        # large tensors to host on every TP rank creates identical D2H
+        # transfers whose results are immediately discarded on TP > 1.
+        if not store or get_parallel().attn_tp_rank != 0:
+            return end
+        # Materialize each scheduler result on host once, rather than issuing
+        # one synchronous D2H transfer per request.  In overlap mode the writer
+        # rank has already copied the tensors asynchronously on copy_stream;
+        # ``.cpu()`` is then a no-op.  The fallback keeps non-overlap correct.
+        cached = getattr(logits_output, "_spec_capture_cpu", None)
+        if cached is None:
+            cached = {
+                name: tensor.cpu()
+                for name, tensor in spec_capture_tensors(
+                    logits_output, SPEC_CAPTURE_ARTIFACTS
+                ).items()
+            }
+            logits_output._spec_capture_cpu = cached
+        wanted = (req.spec_capture.get("features") or {}).keys()
+        for name in wanted:
+            if name in cached:
+                req.spec_capture_states.setdefault(name, []).append(
+                    cached[name][start:end]
+                )
+        return end
+
+    def _sink_spec_capture(self, req: Req, *, failed: bool = False):
+        """Stage a finished capture request for the background Mooncake sink.
+
+        Returns the pending tuple ``_queue_spec_captures`` consumes, or None
+        when there is nothing to transfer: off the writer rank, or when the
+        request's rows were not stored (its result is then an error marker).
+        The per-request result (or an ``{"error": ...}`` marker) is set on
+        ``req.spec_capture_result`` when the batch transfer completes, and
+        returned to the client via the dedicated ``spec_capture`` output field
+        (a per-request channel, unlike per-token ``customized_info``).
+        """
+        spec = req.spec_capture
+        if failed:
+            req.spec_capture_states.clear()
+            req.spec_capture_result = {
+                "sample_id": (spec or {}).get("sample_id"),
+                "error": "the request finished before its capture was stored",
+            }
+            return None
+        if get_sink() is None or get_parallel().attn_tp_rank != 0:
+            return None
+        timing_enabled = os.environ.get("SGLANG_SPEC_CAPTURE_TIMING", "0") == "1"
+        cat_start = time.perf_counter()
+        # With chunked prefill disabled (the required capture-server
+        # configuration), each request owns exactly one contiguous view into
+        # the batch-level D2H buffer.  torch.cat([view]) needlessly copied the
+        # whole capture a second time on CPU.  Keep that view zero-copy;
+        # concatenate only the genuinely chunked case.
+        states = {
+            name: self._coalesce_spec_capture_chunks(chunks)
+            for name, chunks in req.spec_capture_states.items()
+        }
+        cat_ms = (time.perf_counter() - cat_start) * 1000.0
+        req.spec_capture_states = {}
+        return req, spec, states, timing_enabled, cat_ms
+
+    def _queue_spec_captures(self, pending, *, return_logprob: bool) -> None:
+        """Queue one batch transfer while the scheduler runs the next prefill."""
+        if not pending:
+            return
+
+        samples = [(spec, states) for _, spec, states, _, _ in pending]
+        self._spec_capture_batches.append(
+            (
+                pending,
+                get_sink().submit_samples(samples),
+                return_logprob,
+                time.perf_counter(),
+            )
+        )
+        # Bound retained D2H buffers.  Reaching this point means the target
+        # prefill for batch N+1 already overlapped host transfer N; wait only
+        # if N is still finishing before admitting N+2.
+        max_pending = int(
+            os.environ.get("SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES", "2")
+        )
+        if max_pending < 1:
+            raise ValueError("SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES must be >= 1")
+        if len(self._spec_capture_batches) >= max_pending:
+            self.drain_spec_captures(block=True, max_batches=1)
+
+    def has_pending_spec_captures(self) -> bool:
+        return bool(self._spec_capture_batches)
+
+    def drain_spec_captures(
+        self, *, block: bool = False, max_batches: Optional[int] = None
+    ) -> int:
+        """Finish ready transfers and stream their responses on this thread."""
+        completed = 0
+        while self._spec_capture_batches:
+            if max_batches is not None and completed >= max_batches:
+                break
+            pending, future, return_logprob, queued_at = self._spec_capture_batches[0]
+            if not block and not future.done():
+                break
+            self._spec_capture_batches.pop(0)
+            self._complete_spec_capture_batch(
+                pending, future, return_logprob=return_logprob, queued_at=queued_at
+            )
+            completed += 1
+        return completed
+
+    def _complete_spec_capture_batch(
+        self, pending, future, *, return_logprob: bool, queued_at: float
+    ) -> None:
+        try:
+            results = future.result()
+            if len(results) != len(pending):
+                raise RuntimeError(
+                    f"spec-capture sink returned {len(results)} results for "
+                    f"{len(pending)} samples"
+                )
+        except Exception as e:
+            logger.error(
+                "spec-capture batch sink failed for %d requests: %s", len(pending), e
+            )
+            for req, spec, _, _, _ in pending:
+                req.spec_capture_result = {
+                    "sample_id": spec.get("sample_id"),
+                    "error": str(e),
+                }
+        else:
+            for pending_item, result in zip(pending, results):
+                req, _, _, _, _ = pending_item
+                req.spec_capture_result = result
+
+        if any(item[3] for item in pending):
+            logger.info(
+                "[spec-capture-timing] async_batch_complete samples=%d "
+                "queue_to_stream_ms=%.3f cat_ms=%.3f",
+                len(pending),
+                (time.perf_counter() - queued_at) * 1000.0,
+                sum(item[4] for item in pending),
+            )
+        self.output_streamer.stream_output(
+            [item[0] for item in pending], return_logprob
+        )
+
+    @staticmethod
+    def _coalesce_spec_capture_chunks(
+        chunks: List[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        if not chunks:
+            return None
+        if len(chunks) == 1:
+            return chunks[0]
+        return torch.cat(chunks, dim=0)
 
     def _append_prefill_hidden_states(
         self,

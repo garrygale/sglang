@@ -399,6 +399,7 @@ class Req(ReqDllmMixin):
         filler_seed: Optional[int] = None,
         *,
         bidir_prefix_len: int = -1,
+        spec_capture: Optional[Dict[str, Any]] = None,
     ):
         # Input and output info
         self.rid = rid
@@ -479,10 +480,19 @@ class Req(ReqDllmMixin):
         self.custom_logit_processor = custom_logit_processor
         # Unlimited-OCR v2 split-document window state; None for other requests.
         self.uocr_doc: Optional[UocrReqState] = None
+        # Spec-training capture: piggyback the return_hidden_states path (fires
+        # CaptureHiddenMode.FULL); the sink consumes the slices, not the response.
+        self.spec_capture = spec_capture
+        if spec_capture is not None:
+            return_hidden_states = True
         self.return_hidden_states = return_hidden_states
         self.return_hidden_states_mode = get_return_hidden_states_mode(
             return_hidden_states
         )
+        # Captured rows per artifact (see spec_capture_sink.py), and the sink
+        # result the response carries once the request's transfer completes.
+        self.spec_capture_states: Dict[str, List[torch.Tensor]] = {}
+        self.spec_capture_result: Optional[Dict[str, Any]] = None
 
         # Extra key for caller-defined request classification.
         if lora_id is not None:
@@ -1667,6 +1677,8 @@ class Req(ReqDllmMixin):
         self.prefix_len = 0
         self.routed_experts = None
         self.indexer_topk = None
+        # The restarted prefill captures every row again.
+        self.spec_capture_states.clear()
         self.last_node = None
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0

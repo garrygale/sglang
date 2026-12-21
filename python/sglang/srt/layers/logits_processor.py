@@ -273,6 +273,12 @@ class LogitsProcessorOutput:
     # (--enable-return-aux-hidden-states).
     # For in-process consumers of this output; not copied into the response path.
     last_hidden_states: Optional[torch.Tensor] = None
+    # Spec-training capture of a sparse-attention target (see
+    # spec_capture_sink.py): by artifact name, the QSA layers' K/V as written
+    # to the KV pool and the indexer's selection, each `[rows, L, ...]` for the
+    # layers of --spec-capture-kv-layer-ids. Device tensors; `copy_to_cpu`
+    # moves them.
+    spec_capture_kv: Optional[Dict[str, torch.Tensor]] = None
 
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # Log probs of the output tokens. With SGLANG_RETURN_ORIGINAL_LOGPROB set,

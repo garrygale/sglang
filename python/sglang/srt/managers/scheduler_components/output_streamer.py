@@ -37,7 +37,7 @@ from sglang.srt.managers.io_struct import (
     wrap_as_pickle,
 )
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import BaseFinishReason
+from sglang.srt.managers.req_types import FINISH_ABORT, BaseFinishReason
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.runtime_context import (
@@ -310,6 +310,20 @@ class SchedulerOutputStreamer:
         for req in reqs:
             if req is skip_req:
                 continue
+            if req.spec_capture is not None:
+                # Capture requests are not complete until the background sink
+                # has durably published every feature object.  Several
+                # scheduler paths can ask the common streamer to emit a
+                # finished request; centralize the completion barrier here so
+                # none of them can win the race and send a metadata-less 200.
+                # An aborted request has nothing left to publish; report that.
+                if req.spec_capture_result is None:
+                    if not isinstance(req.finished_reason, FINISH_ABORT):
+                        continue
+                    req.spec_capture_result = {
+                        "sample_id": req.spec_capture.get("sample_id"),
+                        "error": "request aborted before its capture was published",
+                    }
             # Kept for the PD decode queue paths, which stream requests that are
             # not in any step's batch yet.
             if req.finished() and req.finished_output:
@@ -502,6 +516,7 @@ class _GenerationStreamAccumulator:
     weight_versions: list = field(default_factory=list)
     prefill_weight_versions: list = field(default_factory=list)
     output_hidden_states: Optional[list] = None
+    spec_capture: list = field(default_factory=list)
     routed_experts: Optional[list] = None
     indexer_topk: Optional[list] = None
     customized_info: dict = field(default_factory=dict)
@@ -847,6 +862,8 @@ class _GenerationStreamAccumulator:
                     self.output_hidden_states.append(hs)
             else:
                 self.output_hidden_states.append(None)
+        # Per-request spec-capture result (aligned with rids), like the field above.
+        self.spec_capture.append(req.spec_capture_result)
         if self.return_routed_experts:
             self.routed_experts.append(
                 req.routed_experts if req.return_routed_experts else None
@@ -965,6 +982,7 @@ class _GenerationStreamAccumulator:
             output_token_entropy_val=None,
             output_token_sampling_mask=self.output_token_sampling_mask,
             output_hidden_states=self.output_hidden_states,
+            spec_capture=self.spec_capture or None,
             routed_experts=self.routed_experts,
             indexer_topk=self.indexer_topk,
             # The Rust egress encodes the per-token lists itself.
