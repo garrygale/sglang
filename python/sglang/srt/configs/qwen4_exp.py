@@ -38,6 +38,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         ple_offload_dir=None,
         ple_embedding_dtype=None,
         index_share_for_mtp_iteration=True,
+        kv_fp4_quant=True,
         source_model_type=None,
         rope_parameters=None,
         layer_types=None,
@@ -82,6 +83,10 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         self.ple_embedding_dtype = ple_embedding_dtype
         # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
+        # Qwen4 K/V pass through a block-16 FP4 fake-quant round trip before they
+        # reach a non-FP4 KV pool, so the numerics match the checkpoint's. Off,
+        # the pool keeps the bf16 K/V (what a bf16-KV deployment engine reads).
+        self.kv_fp4_quant = kv_fp4_quant
         self.source_model_type = source_model_type
 
     @property

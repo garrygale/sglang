@@ -2213,6 +2213,7 @@ class Qwen4ExpAttentionDecoderLayer(
         self.is_qsa = is_qwen_qsa(config)
         self.kv_fp4_quant = (
             config.source_model_type in QWEN4_MODEL_TYPES
+            and getattr(config, "kv_fp4_quant", True)
             and get_model().kv_cache_dtype != "fp4_e4m3_block16"
         )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
