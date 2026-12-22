@@ -455,6 +455,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -1664,6 +1665,8 @@ class Scheduler(
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
+        self.prefill_pad_to_multiple = self.server_args.prefill_pad_to_multiple
+        self.padding_req_count = 0
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._prefill_decode_interval_remaining = 0
         self.prefill_decode_interval_min_bs = (
@@ -5844,6 +5847,14 @@ class Scheduler(
                 ),
             )
 
+        if self.prefill_pad_to_multiple:
+            self._pad_prefill_batch(
+                adder,
+                running_batch,
+                defer_cow_slot=state_aware_admission
+                or shares_memory(self.token_to_kv_pool_allocator),
+            )
+
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_end()
 
@@ -5976,6 +5987,73 @@ class Scheduler(
             new_batch.decoding_reqs = None
 
         return new_batch, running_batch
+
+    def _pad_prefill_batch(
+        self,
+        adder: PrefillAdder,
+        running_batch: ScheduleBatch,
+        *,
+        defer_cow_slot: bool,
+    ) -> None:
+        """Top the batch's token rows up to a multiple of prefill_pad_to_multiple
+        with one padding request (--prefill-pad-to-multiple). Nothing is added
+        when the rows already are a multiple, a chunk is in flight, or the
+        request's row or tokens do not fit: the batch then runs as it is."""
+        rows = sum(req.extend_len for req in adder.can_run_list)
+        pad_len = -rows % self.prefill_pad_to_multiple
+        if not pad_len or adder.new_chunked_req is not None:
+            return
+        counted = adder.counted_reqs
+        # The request-row limit the admission loop holds every candidate to.
+        if len(counted) >= self.get_num_allocatable_reqs(
+            len(running_batch.reqs),
+            running_batch=running_batch,
+            num_held_rows=sum(req.kv.holds_kv for req in counted),
+            admitted_reqs=counted,
+        ):
+            return
+        padding = self._make_padding_req(pad_len)
+        padding.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+        # --max-prefill-tokens bounded the requests' own rows.
+        adder.rem_input_tokens = max(
+            adder.rem_input_tokens, adder.ceil_paged_tokens(pad_len) + 1
+        )
+        adder.add_one_req(
+            padding,
+            has_chunked_req=False,
+            truncation_align_size=self.truncation_align_size,
+        )
+        if padding is not adder.can_run_list[-1]:
+            # Free the state slot its match may have taken.
+            if self.token_to_kv_pool_allocator.state_slots is not None:
+                self._drop_unadmitted_match(padding)
+
+    def _make_padding_req(self, length: int) -> Req:
+        """The request that pads a prefill batch: ``length`` copies of token 0,
+        prefill-only, never streamed (Req.is_padding). Its rows are computed
+        and discarded; the request lives the normal life of a prefill-only
+        request so that its K/V, state slot and request row are accounted."""
+        self.padding_req_count += 1
+        sampling_params = SamplingParams(max_new_tokens=0)
+        # The tokenizer manager does this for every client request; the
+        # scheduler and the result processing read the normalized fields.
+        sampling_params.normalize(self.tokenizer)
+        sampling_params.verify(self.model_config.token_id_vocab_size)
+        req = Req(
+            rid=f"prefill-padding-{self.padding_req_count}",
+            origin_input_text="",
+            origin_input_ids=array("q", [0]) * length,
+            sampling_params=sampling_params,
+            eos_token_ids=self.model_config.hf_eos_token_id,
+            vocab_size=self.model_config.token_id_vocab_size,
+        )
+        # What _handle_generate_request gives a prefill-only request: input
+        # logprobs are skipped, which the DP sync relies on when it counts
+        # one scored token per request.
+        req.logprob_start_len = length
+        req.tokenizer = self.tokenizer
+        req.is_padding = True
+        return req
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]

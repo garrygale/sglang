@@ -173,6 +173,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
+    # The Rust server has no padding request.
+    "prefill_pad_to_multiple",
 )
 
 
@@ -1184,6 +1186,33 @@ def validate_sampling_mask_max_tokens(server_args: Any):
 
 
 _AUX_HIDDEN_STATE_CAPTURE_METHODS = ("EAGLE3", "DFLASH", "DSPARK")
+
+
+def validate_prefill_pad_to_multiple(server_args: Any):
+    """--prefill-pad-to-multiple: single-pass prefills, and no prefix cache.
+
+    The padding request is admitted whole, and its rows must stay out of the
+    radix tree: a later padding request would otherwise find them as a cached
+    prefix and add no rows.
+    """
+    cfg = resolving_view(server_args)
+    multiple = cfg.prefill_pad_to_multiple
+    if not multiple:
+        return
+    if multiple < 1:
+        raise ValueError(
+            f"--prefill-pad-to-multiple must be positive, got {multiple}."
+        )
+    if cfg.chunked_prefill_size != -1:
+        raise ValueError(
+            "--prefill-pad-to-multiple requires --chunked-prefill-size -1 "
+            "(single-pass prefill): the padding request is admitted whole."
+        )
+    if not cfg.disable_radix_cache:
+        raise ValueError(
+            "--prefill-pad-to-multiple requires --disable-radix-cache: the "
+            "padding rows must not enter the prefix cache."
+        )
 
 
 def handle_aux_hidden_state_capture(server_args: Any):

@@ -110,6 +110,21 @@ class Schedule(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    prefill_pad_to_multiple: A[
+        int,
+        Arg(
+            help="Pad every prefill batch up to a multiple of this many token rows "
+            "with an internal request whose output is dropped, so that the kernels "
+            "see a fixed set of batch shapes. This bounds the per-shape autotuning "
+            "and compilation of backends that specialize on the batch shape. 0 "
+            "disables it. Requires --chunked-prefill-size -1 and "
+            "--disable-radix-cache. The padding request takes a request slot "
+            "of its own; a rank whose slots are all in use runs its batch "
+            "unpadded. On backends whose kernels round by batch "
+            "shape, a request's outputs depend on the padded row count as they do "
+            "on any other row count.",
+        ),
+    ] = 0
     prefill_max_requests: A[
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",

@@ -110,12 +110,14 @@ def run_resolution_pipeline(server_args: Any) -> None:
         validate_experimental_sgl_marlin,
         validate_metrics_server_port,
         validate_prefill_decode_interval,
+        validate_prefill_pad_to_multiple,
         validate_response_store,
         validate_sampling_mask_max_tokens,
         validate_uocr_document_config,
     )
 
     run_hook(validate_prefill_decode_interval, server_args)
+    run_hook(validate_prefill_pad_to_multiple, server_args)
     run_hook(validate_response_store, server_args)
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)

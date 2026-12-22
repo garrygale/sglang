@@ -43,6 +43,7 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_decode_interval",
     "enable_dynamic_chunking",
     "max_prefill_tokens",
+    "prefill_pad_to_multiple",
     "prefill_max_requests",
     "schedule_policy",
     "enable_priority_scheduling",

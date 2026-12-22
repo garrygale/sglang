@@ -343,6 +343,9 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    # The scheduler sets it on the request that pads a prefill batch
+    # (--prefill-pad-to-multiple): prefill-only, and its output is never streamed.
+    is_padding: bool = False
 
     def __init__(
         self,

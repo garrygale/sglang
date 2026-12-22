@@ -833,7 +833,12 @@ class SchedulerBatchResultProcessor:
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
                 run_release_ops(kv_ops)
                 auxiliary_output.consume(batch, commits)
-            stream_reqs = self._reqs_still_in_batch(batch, still_in_batch_rows)
+            # A padding request's rows are computed and dropped; no client waits.
+            stream_reqs = [
+                req
+                for req in self._reqs_still_in_batch(batch, still_in_batch_rows)
+                if not req.is_padding
+            ]
             if pending_spec_captures:
                 # A capture request streams once its sink transfer completes
                 # (drain_spec_captures); its KV work is not held back.
