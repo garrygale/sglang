@@ -103,6 +103,27 @@ def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
     return cache.view(cache.shape[0] * cache.shape[1], cache.shape[2], cache.shape[3])
 
 
+def _takes_torch_sparse_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, slots: torch.Tensor
+) -> bool:
+    """The kernel entry's contract without its head-pair table."""
+    return (
+        q.ndim == k.ndim == v.ndim == 3
+        and slots.ndim == 2
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.device == k.device == v.device == slots.device
+        and k.shape == v.shape
+        and q.shape[2] == k.shape[2] == 256
+        and k.shape[1] >= 1
+        and q.shape[1] % k.shape[1] == 0
+        and q.shape[0] == slots.shape[0]
+        and slots.dtype == torch.int32
+        and k.stride() == v.stride() == (k.shape[1] * 256, 256, 1)
+        and q.stride(2) == 1
+        and slots.stride(1) == 1
+    )
+
+
 def _npu_sparse_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -110,21 +131,53 @@ def _npu_sparse_attention(
     token_slots: torch.Tensor,
     softmax_scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Adapt the KV pools and run SFA for a query or its TP head fragments."""
+    """Adapt the KV pools and run SFA for a query or its TP head fragments.
+
+    sgl_kernel_npu's entry lists the head pairs it takes (24:2, 12:1, 6:1
+    and 3:1 on 2026.11) and refuses the others, although everything behind
+    its check is written over ``heads // kv_heads`` and is the path every
+    listed pair but 3:1 takes anyway. A refused pair that meets the rest of
+    the contract (Qwen4-35B-A3B is 16:2) is sent there directly.
+    """
     from sgl_kernel_npu.operators.attention import (
         qsa_sparse_attention as sparse_attention,
     )
 
+    try:
+        from sgl_kernel_npu.implementation.triton.attention.qsa_sparse_attention import (
+            can_run_sparse_attention,
+        )
+        from sgl_kernel_npu.implementation.triton.attention.qsa_torch_attention import (
+            torch_attention,
+        )
+    except ImportError:  # another kernel build: the entry's own refusal stands
+        can_run_sparse_attention = torch_attention = None
+
     k_cache = _flatten_qsa_kv_cache(k_cache, "k_cache")
     v_cache = _flatten_qsa_kv_cache(v_cache, "v_cache")
-    if q.ndim == 4:
-        return torch.cat(
-            [
-                sparse_attention(fragment, k_cache, v_cache, token_slots, softmax_scale)
-                for fragment in q.unbind(0)
-            ]
+
+    def run(query: torch.Tensor) -> torch.Tensor:
+        accepted = (
+            can_run_sparse_attention is not None
+            and can_run_sparse_attention(query, k_cache, v_cache, token_slots)
         )
-    return sparse_attention(q, k_cache, v_cache, token_slots, softmax_scale)
+        if accepted or torch_attention is None or not _takes_torch_sparse_attention(
+            query, k_cache, v_cache, token_slots
+        ):
+            return sparse_attention(query, k_cache, v_cache, token_slots, softmax_scale)
+        if query.shape[0] == 0 or k_cache.shape[0] == 0:
+            return torch.zeros(query.shape, dtype=query.dtype, device=query.device)
+        return torch_attention(
+            query,
+            k_cache,
+            v_cache,
+            token_slots,
+            softmax_scale or query.shape[2] ** -0.5,
+        )
+
+    if q.ndim == 4:
+        return torch.cat([run(fragment) for fragment in q.unbind(0)])
+    return run(q)
 
 
 def _extend_token_to_batch_idx(
