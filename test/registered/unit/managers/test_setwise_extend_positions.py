@@ -55,7 +55,9 @@ def _read(rid, anchors):
 def _process_prefill(batch, result, logprobs=None, still_in_batch=lambda req: True):
     logprobs = logprobs or _logprob_processor()
     kwargs = dict.fromkeys(
-        f.name for f in fields(SchedulerBatchResultProcessor) if f.default is MISSING
+        f.name
+        for f in fields(SchedulerBatchResultProcessor)
+        if f.init and f.default is MISSING
     )
     kwargs.update(
         is_generation=True,

@@ -87,7 +87,9 @@ def _decode_req(rid, max_new_tokens, to_finish=None):
 def _processor_kwargs(**kwargs):
     """The processor's required fields, None but for ``kwargs``."""
     fixed = dict.fromkeys(
-        f.name for f in fields(SchedulerBatchResultProcessor) if f.default is MISSING
+        f.name
+        for f in fields(SchedulerBatchResultProcessor)
+        if f.init and f.default is MISSING
     )
     fixed.update(
         is_generation=True,
