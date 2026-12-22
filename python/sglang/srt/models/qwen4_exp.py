@@ -2196,13 +2196,15 @@ class QsaKvCapture:
 
     The named QSA layers stash the K/V they hand to attention (what the KV
     pool stores) and the indexer's selection as block ids; the model stacks
-    them, in layer order, onto the forward's LogitsProcessorOutput.
+    them, in layer order, onto the forward's LogitsProcessorOutput. K/V are
+    kept as ``[rows, kv_heads, head_dim]``.
     """
 
-    def __init__(self, layer_ids, compress_ratio: int):
+    def __init__(self, layer_ids, compress_ratio: int, head_dim: int):
         # Ascending: the artifacts' layer axis follows the layer numbers.
         self.layer_ids = sorted(layer_ids)
         self.compress_ratio = compress_ratio
+        self.head_dim = head_dim
         # SGLANG_SPEC_CAPTURE_STRICT=1 reads each selection back to confirm its
         # layout (a device sync per captured layer).
         self.check = os.environ.get("SGLANG_SPEC_CAPTURE_STRICT", "0") == "1"
@@ -2229,6 +2231,10 @@ class QsaKvCapture:
                 "spec-capture: the QSA indexer returned no selection for this "
                 "prefill; --spec-capture-kv-layer-ids needs its top-k on every row"
             )
+        # The NPU prefill kernels hand out [rows, kv_heads * head_dim], as the
+        # KV pool stores it; the CUDA ones [rows, kv_heads, head_dim].
+        k = k.reshape(k.shape[0], -1, self.head_dim)
+        v = v.reshape(v.shape[0], -1, self.head_dim)
         self.layers[layer_id] = (
             k.clone(),
             v.clone(),
@@ -2880,7 +2886,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     "sparse-attention layer"
                 )
             if capture is None:
-                capture = QsaKvCapture(kv_layer_ids, layer.indexer.compress_ratio)
+                capture = QsaKvCapture(
+                    kv_layer_ids, layer.indexer.compress_ratio, layer.head_dim
+                )
             layer.spec_capture_kv = capture
         self.model.spec_capture_kv = capture
 

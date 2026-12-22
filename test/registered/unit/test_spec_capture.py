@@ -256,7 +256,7 @@ def _stash_two_layers(capture, rows):
 
 
 def test_collect_stacks_the_layers_in_layer_order():
-    capture = QsaKvCapture([7, 3], RATIO)  # named out of order
+    capture = QsaKvCapture([7, 3], RATIO, 256)  # named out of order
     rows = 6
     stashed, expanded = _stash_two_layers(capture, rows)
     assert capture.layers  # stashed until the forward collects
@@ -280,10 +280,30 @@ def test_collect_stacks_the_layers_in_layer_order():
     assert kv[ARTIFACT_KV_KEYS][:, 0].abs().sum() > 0
 
 
+def test_stash_takes_the_npu_prefill_kv_layout():
+    # The NPU prefill kernels return [rows, kv_heads * head_dim], the layout
+    # the KV pool stores.
+    capture = QsaKvCapture([3], RATIO, 256)
+    rows = 5
+    _, expanded = _selection(list(range(rows)))
+    k = torch.randn(rows, 2 * 256).to(torch.bfloat16)
+    v = torch.randn(rows, 2 * 256).to(torch.bfloat16)
+    capture.stash(3, k, v, expanded, _prefill())
+    kv = capture.collect(
+        _prefill(),
+        LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=torch.randn(rows, 8)
+        ),
+    ).spec_capture_kv
+    assert kv[ARTIFACT_KV_KEYS].shape == (rows, 1, 2, 256)
+    torch.testing.assert_close(kv[ARTIFACT_KV_KEYS][:, 0], k.view(rows, 2, 256))
+    torch.testing.assert_close(kv[ARTIFACT_KV_VALUES][:, 0], v.view(rows, 2, 256))
+
+
 def test_collect_cuts_dp_padding_rows():
     # MAX_LEN DP padding appends rows without a request; the indexer leaves
     # them out, the K/V projections do not.
-    capture = QsaKvCapture([3], RATIO)
+    capture = QsaKvCapture([3], RATIO, 4)
     capture.layers[3] = (
         torch.randn(5, 2, 4),
         torch.randn(5, 2, 4),
@@ -296,7 +316,7 @@ def test_collect_cuts_dp_padding_rows():
 
 
 def test_stash_skips_forwards_without_full_hidden_state_capture():
-    capture = QsaKvCapture([3], RATIO)
+    capture = QsaKvCapture([3], RATIO, 4)
     for batch in (
         _prefill(CaptureHiddenMode.LAST),
         _prefill(CaptureHiddenMode.NULL),
@@ -309,7 +329,7 @@ def test_stash_skips_forwards_without_full_hidden_state_capture():
 
 
 def test_stash_needs_the_indexers_selection():
-    capture = QsaKvCapture([3], RATIO)
+    capture = QsaKvCapture([3], RATIO, 4)
     k, v = torch.randn(2, 2, 4), torch.randn(2, 2, 4)
     with pytest.raises(RuntimeError, match="no selection"):
         capture.stash(3, k, v, None, _prefill())
@@ -319,7 +339,7 @@ def test_stash_needs_the_indexers_selection():
 
 
 def test_collect_needs_every_named_layer():
-    capture = QsaKvCapture([3, 7], RATIO)
+    capture = QsaKvCapture([3, 7], RATIO, 4)
     capture.stash(
         3,
         torch.randn(2, 2, 4),
@@ -333,7 +353,7 @@ def test_collect_needs_every_named_layer():
 
 
 def test_collect_checks_the_hidden_state_rows():
-    capture = QsaKvCapture([3], RATIO)
+    capture = QsaKvCapture([3], RATIO, 4)
     capture.stash(
         3,
         torch.randn(3, 2, 4),
