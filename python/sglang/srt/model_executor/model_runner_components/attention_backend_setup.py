@@ -97,7 +97,7 @@ def configure_spec_capture(*, model, is_draft_worker: bool) -> None:
         raise ValueError(
             "--spec-capture-kv-layer-ids needs the whole K/V on the writer rank, "
             "but attention-TP shards the KV heads: run attention under DP "
-            "(--enable-dp-attention with dp_size == tp_size, attention-TP size 1)"
+            "(--attn-dp-size equal to --tp-size, attention-TP size 1)"
         )
     if not hasattr(model, "set_spec_capture"):
         raise ValueError(
