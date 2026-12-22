@@ -124,6 +124,59 @@ def _takes_torch_sparse_attention(
     )
 
 
+def _sparse_attention_in_threes(
+    query: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    slots: torch.Tensor,
+    scale: float,
+    sparse_attention,
+    can_run_sparse_attention,
+) -> Optional[torch.Tensor]:
+    """Run the 3:1 kernel for a head pair its entry does not list.
+
+    Every K/V head's query heads are padded to a multiple of three and sent
+    three at a time against that K/V head alone; the padded heads are
+    dropped. ``None`` when the kernel will not take the 3:1 form either.
+    """
+    rows, _, dim = query.shape
+    heads_per_kv = query.shape[1] // k.shape[1]
+    triples = -(-heads_per_kv // 3)
+    k_head = k[:, :1].contiguous()
+    v_head = v[:, :1].contiguous()
+    if not can_run_sparse_attention(
+        query[:, :3].contiguous(), k_head, v_head, slots
+    ):
+        return None
+    outputs = []
+    for kv_head in range(k.shape[1]):
+        if kv_head:
+            k_head = k[:, kv_head : kv_head + 1].contiguous()
+            v_head = v[:, kv_head : kv_head + 1].contiguous()
+        group = torch.zeros(
+            rows, triples * 3, dim, dtype=query.dtype, device=query.device
+        )
+        group[:, :heads_per_kv] = query[
+            :, kv_head * heads_per_kv : (kv_head + 1) * heads_per_kv
+        ]
+        outputs.append(
+            torch.cat(
+                [
+                    sparse_attention(
+                        group[:, start : start + 3].contiguous(),
+                        k_head,
+                        v_head,
+                        slots,
+                        scale,
+                    )
+                    for start in range(0, triples * 3, 3)
+                ],
+                dim=1,
+            )[:, :heads_per_kv]
+        )
+    return torch.cat(outputs, dim=1)
+
+
 def _npu_sparse_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -134,10 +187,12 @@ def _npu_sparse_attention(
     """Adapt the KV pools and run SFA for a query or its TP head fragments.
 
     sgl_kernel_npu's entry lists the head pairs it takes (24:2, 12:1, 6:1
-    and 3:1 on 2026.11) and refuses the others, although everything behind
-    its check is written over ``heads // kv_heads`` and is the path every
-    listed pair but 3:1 takes anyway. A refused pair that meets the rest of
-    the contract (Qwen4-35B-A3B is 16:2) is sent there directly.
+    and 3:1 on 2026.11) and refuses the others, Qwen4-35B-A3B's 16:2 among
+    them. On a 950DT only the 3:1 pair runs the kernel; the other listed
+    pairs come back from the entry's own torch reference, at about half a
+    millisecond per query row. A refused pair that meets the rest of the
+    contract therefore goes to the 3:1 kernel three query heads at a time,
+    and to the torch reference only when that form is refused as well.
     """
     from sgl_kernel_npu.operators.attention import (
         qsa_sparse_attention as sparse_attention,
@@ -167,13 +222,19 @@ def _npu_sparse_attention(
             return sparse_attention(query, k_cache, v_cache, token_slots, softmax_scale)
         if query.shape[0] == 0 or k_cache.shape[0] == 0:
             return torch.zeros(query.shape, dtype=query.dtype, device=query.device)
-        return torch_attention(
+        scale = softmax_scale or query.shape[2] ** -0.5
+        threes = _sparse_attention_in_threes(
             query,
             k_cache,
             v_cache,
             token_slots,
-            softmax_scale or query.shape[2] ** -0.5,
+            scale,
+            sparse_attention,
+            can_run_sparse_attention,
         )
+        if threes is not None:
+            return threes
+        return torch_attention(query, k_cache, v_cache, token_slots, scale)
 
     if q.ndim == 4:
         return torch.cat([run(fragment) for fragment in q.unbind(0)])
