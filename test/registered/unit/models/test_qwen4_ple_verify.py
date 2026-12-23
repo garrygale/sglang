@@ -193,6 +193,29 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                     torch.testing.assert_close(case.ngram.context, before)
 
 
+class TestQwen4PLEShortConvKernel(CustomTestCase):
+    def test_the_npu_kernel_is_taken_for_its_shape_only(self):
+        def layer(channels, kernel, dilation):
+            return SimpleNamespace(
+                conv_channels=channels,
+                short_conv_dilation=dilation,
+                conv1d=SimpleNamespace(weight=torch.ones(channels, 1, kernel)),
+            )
+
+        with patch.object(qwen4_exp, "_is_npu", False):
+            self.assertFalse(qwen4_exp._npu_short_conv_serves(layer(10240, 4, 3)))
+        with patch.object(qwen4_exp, "_is_npu", True):
+            self.assertTrue(qwen4_exp._npu_short_conv_serves(layer(10240, 4, 3)))
+            # Qwen4-35B-A3B has four hyper-connection streams: 8192 channels.
+            for channels, kernel, dilation in (
+                (8192, 4, 3),
+                (10240, 2, 3),
+                (10240, 4, 2),
+            ):
+                layer_here = layer(channels, kernel, dilation)
+                self.assertFalse(qwen4_exp._npu_short_conv_serves(layer_here))
+
+
 class _FailingLayer:
     ple = None
 

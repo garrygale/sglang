@@ -617,6 +617,18 @@ def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
 
 
+def _npu_short_conv_serves(layer) -> bool:
+    """Whether sgl_kernel_npu's short convolution serves this PLE: one shape
+    (C = 10240, kernel 4, dilation 3). Any other PLE keeps the native
+    convolution on the decode paths as well."""
+    return (
+        _is_npu
+        and layer.conv_channels == 10240
+        and tuple(layer.conv1d.weight.shape) == (10240, 1, 4)
+        and layer.short_conv_dilation == 3
+    )
+
+
 class Qwen4ExpPLEGroupedNorm(nn.Module):
     def __init__(
         self,
@@ -1401,7 +1413,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 )
                 conv_input = torch.cat([state, x.unsqueeze(-1)], dim=-1)
             # The NPU kernel is graph-capturable and returns [B, C] directly.
-            if _is_npu:
+            if _npu_short_conv_serves(self):
                 conv_output = ple_short_conv(
                     conv_input,
                     self.conv1d.weight.to(dtype=x.dtype),
@@ -1434,7 +1446,9 @@ class Qwen4ExpPLELayer(nn.Module):
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
         # Decode/verify use the graph-capturable NPU kernel. Its output is
         # already [B, W, C]; ordinary prefill retains native convolution.
-        if _is_npu and (batch.mode.is_target_verify() or batch.mode.is_decode()):
+        if _npu_short_conv_serves(self) and (
+            batch.mode.is_target_verify() or batch.mode.is_decode()
+        ):
             conv_output = ple_short_conv(
                 conv_input,
                 self.conv1d.weight.to(dtype=x.dtype),
