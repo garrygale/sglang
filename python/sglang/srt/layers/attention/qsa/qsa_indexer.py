@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional, Tuple
 
 import torch
@@ -45,6 +46,31 @@ _is_npu = is_npu()
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+
+
+@lru_cache(None)
+def _npu_qsa_rmsnorm_mrope():
+    """sgl_kernel_npu fused QSA RMSNorm+MRoPE (CV-C1), or None if unavailable.
+
+    The e920 overlay ships qsa_rmsnorm_mrope: it fuses the QSA indexer's Gemma
+    RMSNorm, interleaved MRoPE and position lookup into one launch.  Only
+    arch35 (A5) is enabled.  There the eager GemmaRMSNorm is
+    torch_npu.npu_rms_norm(x, 1.0 + weight, eps) with gamma rounded to bf16 by
+    the tensor add, so the caller passes a weight whose fp32 "+1" reproduces
+    that bf16 gamma rounding exactly (see _npu_fused_norm_rope).
+    """
+    if not _is_npu:
+        return None
+    try:
+        from sgl_kernel_npu.operators.norm import qsa_rmsnorm_mrope
+        from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
+
+        if get_hardware().generation is not Generation.ARCH35:
+            return None
+        print("[cv-c1] QSA indexer norm+MRoPE: fused qsa_rmsnorm_mrope enabled", flush=True)
+        return qsa_rmsnorm_mrope
+    except Exception:
+        return None
 
 
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
@@ -170,6 +196,71 @@ class QSAIndexer(MultiPlatformOp):
         self._rope_axis_map_cache = axis_map.to(device)
         return self._rope_axis_map_cache
 
+    def _npu_fused_norm_rope(self, tensor, norm, positions):
+        """Fused Gemma RMSNorm + MRoPE for one QSA indexer tensor (CV-C1).
+
+        Returns None when the op is unavailable or the contract does not match,
+        so every caller falls back to the eager norm + apply_rope path.
+        """
+        fn = _npu_qsa_rmsnorm_mrope()
+        if (
+            fn is None
+            or tensor.numel() == 0
+            or tensor.dtype != torch.bfloat16
+            or tensor.ndim != 3
+            or tensor.shape[-1] != 128
+            or norm.weight.dtype != torch.bfloat16
+        ):
+            return None
+        rope = self.rotary_emb
+        if (
+            not getattr(rope, "is_neox_style", False)
+            or int(getattr(rope, "rotary_dim", 0)) != 64
+            or rope.cos_sin_cache.dtype not in (torch.bfloat16, torch.float32)
+            or rope.cos_sin_cache.device != tensor.device
+            or positions.ndim not in (1, 2)
+            or positions.shape[-1] != tensor.shape[0]
+        ):
+            return None
+        if positions.ndim == 1:
+            positions = positions.expand(3, -1)
+            section = [0, 0, 0]
+        else:
+            section = list(getattr(rope, "mrope_section", None) or ())
+            if (
+                positions.shape[0] != 3
+                or not getattr(rope, "mrope_interleaved", False)
+                or len(section) != 3
+            ):
+                return None
+        # ARCH35 eager GemmaRMSNorm rounds gamma=(1+weight) to bf16 first
+        # (torch_npu.npu_rms_norm(x, 1.0 + weight, eps)).  Round gamma the same
+        # way and pass bf16(gamma) - 1, whose fp32 "+1" recovers gamma exactly.
+        gemma_weight = getattr(norm, "gemma_weight", None)
+        cached = getattr(norm, "_npu_fused_weight_cache", None)
+        key = None if gemma_weight is None else (gemma_weight.data_ptr(), gemma_weight._version)
+        if cached is not None and cached[0] == key:
+            weight = cached[1]
+        else:
+            gamma = (norm.weight.data.float() + 1.0).to(torch.bfloat16)
+            weight = (gamma.float() - 1.0).to(torch.bfloat16)
+            if gemma_weight is not None:
+                # gemma_weight is refreshed (copy_ + add_) by GemmaRMSNorm on
+                # every weight load, which bumps _version; the cache follows it.
+                norm._npu_fused_weight_cache = (key, weight)
+        try:
+            return fn(
+                tensor,
+                weight,
+                rope.cos_sin_cache,
+                norm.variance_epsilon,
+                section,
+                rope.rotary_dim,
+                positions,
+            )
+        except Exception:
+            return None
+
     def project_qk(
         self,
         hidden_states: torch.Tensor,
@@ -228,10 +319,13 @@ class QSAIndexer(MultiPlatformOp):
                 return q, token_k, True
             q_raw = qk[:, :q_width]
 
-        q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
-            -1, self.index_n_heads, self.index_head_dim
-        )
-        q = self.apply_rope(positions, q)
+        q = q_raw.reshape(-1, self.index_n_heads, self.index_head_dim)
+        q = self._npu_fused_norm_rope(q, self.q_layernorm, positions)
+        if q is None:
+            q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
+                -1, self.index_n_heads, self.index_head_dim
+            )
+            q = self.apply_rope(positions, q)
         if pool is not None:
             q = q.to(pool.qsa_compressed_dtype)
         return q if query_slice is None else q[query_slice], token_k, False
@@ -239,6 +333,13 @@ class QSAIndexer(MultiPlatformOp):
     def normalize_compressed_keys(
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
     ) -> torch.Tensor:
+        fused = self._npu_fused_norm_rope(
+            compressed_keys.reshape(-1, self.index_kv_heads, self.index_head_dim),
+            self.k_layernorm,
+            block_positions,
+        )
+        if fused is not None:
+            return fused
         normalized = self.k_layernorm(
             compressed_keys.reshape(-1, self.index_head_dim)
         ).reshape(-1, self.index_kv_heads, self.index_head_dim)

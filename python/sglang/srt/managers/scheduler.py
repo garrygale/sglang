@@ -6948,6 +6948,8 @@ class Scheduler(
         for. Under Confidential Computing the copy would block this thread until
         the forward is done, so the worker issues it from its own thread instead.
         """
+        _spec_timing = os.environ.get("SGLANG_SPEC_CAPTURE_TIMING", "0") == "1"
+        _spec_copy_start = time.perf_counter() if _spec_timing else 0.0
         copy_fn = partial(
             batch_result.copy_to_cpu,
             return_logprob=batch.return_logprob,
@@ -6969,6 +6971,13 @@ class Scheduler(
                 copy_fn()
             else:
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
+        if _spec_timing:
+            logger.info(
+                "[spec-capture-timing] d2h_copy_issue_ms=%.3f async=%s reqs=%d",
+                (time.perf_counter() - _spec_copy_start) * 1000.0,
+                self.enable_async_d2h_copy,
+                len(batch.reqs),
+            )
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_BATCH_RESULT)
     def process_batch_result(

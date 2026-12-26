@@ -543,7 +543,14 @@ class SchedulerBatchResultProcessor:
 
         if self.is_generation:
             if result.copy_done is not None:
+                _d2h_sync_start = time.perf_counter()
                 result.copy_done.synchronize()
+                if os.environ.get("SGLANG_SPEC_CAPTURE_TIMING", "0") == "1":
+                    logger.info(
+                        "[spec-capture-timing] d2h_sync_ms=%.3f reqs=%d",
+                        (time.perf_counter() - _d2h_sync_start) * 1000.0,
+                        len(batch.reqs),
+                    )
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )
@@ -1050,6 +1057,7 @@ class SchedulerBatchResultProcessor:
         # ``.cpu()`` is then a no-op.  The fallback keeps non-overlap correct.
         cached = getattr(logits_output, "_spec_capture_cpu", None)
         if cached is None:
+            _d2h_cpu_start = time.perf_counter()
             cached = {
                 name: tensor.cpu()
                 for name, tensor in spec_capture_tensors(
@@ -1057,6 +1065,12 @@ class SchedulerBatchResultProcessor:
                 ).items()
             }
             logits_output._spec_capture_cpu = cached
+            if os.environ.get("SGLANG_SPEC_CAPTURE_TIMING", "0") == "1":
+                logger.info(
+                    "[spec-capture-timing] d2h_tensor_cpu_ms=%.3f tensors=%d",
+                    (time.perf_counter() - _d2h_cpu_start) * 1000.0,
+                    len(cached),
+                )
         wanted = (req.spec_capture.get("features") or {}).keys()
         for name in wanted:
             if name in cached:
