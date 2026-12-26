@@ -2011,7 +2011,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             else:
                 attention = qsa_sparse_attention
             kv = pool.layer_router.read(layer.layer_id)
-            output = attention(q, kv.key(), kv.value(), slots, layer.scaling)
+            import os
+            if _is_npu and os.getenv("GBSA_CAPTURE") in ("on","check") and q.numel() and slots.numel():
+                from .q4_gbsa import capture
+                output = capture(q, _flatten_qsa_kv_cache(kv.key(),"K"),
+                                 _flatten_qsa_kv_cache(kv.value(),"V"), slots, layer.scaling,
+                                 lambda: attention(q,kv.key(),kv.value(),slots,layer.scaling))
+            else:
+                output = attention(q, kv.key(), kv.value(), slots, layer.scaling)
             if layout is not None:
                 output = qsa_all_to_all(output, layout.attention_splits)[
                     :num_valid_rows

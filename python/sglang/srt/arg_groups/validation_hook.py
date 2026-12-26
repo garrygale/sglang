@@ -1320,9 +1320,9 @@ def handle_spec_capture(server_args: Any):
             f"--enable-spec-capture with {method} requires "
             "--spec-capture-aux-layer-ids."
         )
-    if cfg.spec_capture_last_hidden not in ("final", "hc"):
+    if cfg.spec_capture_last_hidden not in ("final", "hc", "hc_final"):
         raise ValueError(
-            "--spec-capture-last-hidden must be 'final' or 'hc', got "
+            "--spec-capture-last-hidden must be 'final', 'hc' or 'hc_final', got "
             f"{cfg.spec_capture_last_hidden!r}."
         )
     for flag, layer_ids in (

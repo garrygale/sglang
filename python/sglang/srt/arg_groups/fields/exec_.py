@@ -241,8 +241,10 @@ class ExecFeatures(msgspec.Struct):
             help="Which last hidden state spec-capture stores: final, the "
             "hidden state after the final norm; hc, the hyper-connection "
             "streams after the last decoder layer, which the final mixer "
-            "reads (hc_count * hidden_size, Qwen4).",
-            choices=["final", "hc"],
+            "reads (hc_count * hidden_size, Qwen4). hc_final is the concat "
+            "[hc streams | post-norm final hidden] used by Domino L1 + "
+            "mtp_fusion_hc_count together.",
+            choices=["final", "hc", "hc_final"],
         ),
     ] = "final"
     enable_return_routed_experts: A[

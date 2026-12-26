@@ -2886,7 +2886,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         """
         if not self.pp_group.is_last_rank:
             return
-        if last_hidden not in ("final", "hc"):
+        if last_hidden not in ("final", "hc", "hc_final"):
             raise ValueError(
                 f"unknown spec-capture last-hidden mode {last_hidden!r}"
             )
@@ -2982,6 +2982,18 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 )
             if self.spec_capture_last_hidden == "hc":
                 output.last_hidden_states = hc_hidden_states
+            elif self.spec_capture_last_hidden == "hc_final":
+                # Domino L1/TV needs the post-norm final hidden (lm_head
+                # width); mtp_fusion_hc_count needs the HC streams. Emit the
+                # two concatenated: [hc_count * H | H].
+                if output.last_hidden_states is None:
+                    raise ValueError(
+                        "spec_capture_last_hidden='hc_final' needs the final "
+                        "hidden state from the logits processor"
+                    )
+                output.last_hidden_states = torch.cat(
+                    (hc_hidden_states, output.last_hidden_states), dim=-1
+                )
         if kv_capture is not None:
             output = kv_capture.collect(forward_batch, output)
         return output
